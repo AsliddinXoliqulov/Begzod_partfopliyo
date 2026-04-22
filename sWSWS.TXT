@@ -1,0 +1,597 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+
+#define WIFI_SSID "20262026"
+#define WIFI_PASSWORD "20222022"
+
+#define BOT_TOKEN "8636849154:AAEx7ogGmB2OrHGIWb_RGD_3ATljL3WYfE0"
+String CHAT_IDS[] = {
+  "7506041665",
+  "987654321"
+};
+
+const int CHAT_COUNT = 2;
+
+#define DHTPIN 4
+#define DHTTYPE DHT11
+
+#define PIR_PIN 13
+#define LDR_PIN 34
+#define GAS_PIN 35
+
+#define BUZZER_PIN 18
+#define LED1_PIN 19
+#define LED2_PIN 23
+#define SERVO_DOOR_PIN 14
+#define FAN_PIN 27
+
+#define LCD_SDA 21
+#define LCD_SCL 22
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(DHTPIN, DHTTYPE);
+Servo doorServo;
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+Preferences prefs;
+
+// ================== HOLAT ==================
+bool autoMode = true;
+
+bool led1Manual = false;
+bool led2Manual = false;
+bool buzzerManual = false;
+bool fanManual = false;
+bool doorOpen = false;
+
+bool pirState = false;
+bool prevPirState = false;
+
+bool isNight = false;
+bool prevIsNight = false;
+
+bool gasDetected = false;
+bool prevGasDetected = false;
+
+bool fanState = false;
+
+bool led1State = false;
+bool led2State = false;
+bool buzzerState = false;
+
+int ldrValue = 0;
+int gasValue = 0;
+float tempC = 0;
+float hum = 0;
+
+// ================== THRESHOLD ==================
+int LDR_THRESHOLD = 2500;
+float TEMP_THRESHOLD = 30.0;
+int GAS_THRESHOLD = 1800;
+
+// PIR
+unsigned long pirHoldUntil = 0;
+const unsigned long PIR_HOLD_TIME = 5000;
+
+// Gaz signal
+bool gasAlarmActive = false;
+unsigned long gasAlarmStart = 0;
+unsigned long gasLastTrigger = 0;
+const unsigned long GAS_BUZZER_DURATION = 10000;
+const unsigned long GAS_COOLDOWN = 30000;
+
+// LCD event
+bool eventScreenActive = false;
+String eventLine1 = "";
+String eventLine2 = "";
+unsigned long eventScreenStart = 0;
+unsigned long eventScreenDuration = 0;
+
+// Timer
+unsigned long lastSensorRead = 0;
+unsigned long lastBotCheck = 0;
+unsigned long lastSerialPrint = 0;
+unsigned long lastFaceFrame = 0;
+
+const unsigned long SENSOR_INTERVAL = 400;
+const unsigned long BOT_INTERVAL = 1000;
+const unsigned long SERIAL_INTERVAL = 2000;
+const unsigned long FACE_INTERVAL = 140;
+
+// Startup msg
+String customWelcome = "";
+
+// Face animation
+int faceFrame = 0;
+
+// Keyboard
+String keyboardJson =
+  "[[\"/status\", \"/auto\", \"/manual\"],"
+  "[\"/door_open\", \"/door_close\"],"
+  "[\"/led1_on\", \"/led1_off\"],"
+  "[\"/fan_on\", \"/fan_off\"],"
+  "[\"/buzzer_on\", \"/buzzer_off\"],"
+  "[\"/setmsg\", \"/clearmsg\"]]";
+
+// ================== YORDAMCHI ==================
+void setDoor(bool openDoor) {
+  doorOpen = openDoor;
+  if (doorOpen) doorServo.write(90);
+  else doorServo.write(0);
+}
+
+void setBuzzer(bool on) {
+  buzzerState = on;
+  digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
+}
+
+void setLed1(bool on) {
+  led1State = on;
+  digitalWrite(LED1_PIN, on ? HIGH : LOW);
+}
+
+void setLed2(bool on) {
+  led2State = on;
+  digitalWrite(LED2_PIN, on ? HIGH : LOW);
+}
+
+void setFan(bool on) {
+  fanState = on;
+  digitalWrite(FAN_PIN, on ? LOW : HIGH); // active-low
+}
+
+void resetManualStates() {
+  led1Manual = false;
+  led2Manual = false;
+  buzzerManual = false;
+  fanManual = false;
+}
+
+void saveWelcomeText(String txt) {
+  customWelcome = txt;
+  prefs.begin("smart-home", false);
+  prefs.putString("welcome", customWelcome);
+  prefs.end();
+}
+
+void loadWelcomeText() {
+  prefs.begin("smart-home", true);
+  customWelcome = prefs.getString("welcome", "");
+  prefs.end();
+}
+
+void clearWelcomeText() {
+  customWelcome = "";
+  prefs.begin("smart-home", false);
+  prefs.putString("welcome", "");
+  prefs.end();
+}
+
+String getStatusText() {
+  String s = "";
+  s += "Rejim: " + String(autoMode ? "AUTO" : "MANUAL") + "\n";
+  s += "Harorat: " + String(tempC, 1) + " C\n";
+  s += "Namlik: " + String(hum, 1) + " %\n";
+  s += "LDR: " + String(ldrValue) + "\n";
+  s += "Holat: " + String(isNight ? "TUN" : "KUN") + "\n";
+  s += "PIR: " + String(pirState ? "HARAKAT BOR" : "harakat yoq") + "\n";
+  s += "Gaz: " + String(gasValue) + "\n";
+  s += "Eshik: " + String(doorOpen ? "ochiq" : "yopiq") + "\n";
+  s += "LED1: " + String(led1State ? "ON" : "OFF") + "\n";
+  s += "LED2: " + String(led2State ? "ON" : "OFF") + "\n";
+  s += "Fan: " + String(fanState ? "ON" : "OFF") + "\n";
+  s += "Buzzer: " + String(buzzerState ? "ON" : "OFF");
+  return s;
+}
+
+void showEvent(String line1, String line2, unsigned long durationMs) {
+  eventLine1 = line1;
+  eventLine2 = line2;
+  eventScreenActive = true;
+  eventScreenStart = millis();
+  eventScreenDuration = durationMs;
+}
+
+void readSensors() {
+  tempC = dht.readTemperature();
+  hum = dht.readHumidity();
+  pirState = digitalRead(PIR_PIN);
+  ldrValue = analogRead(LDR_PIN);
+  gasValue = analogRead(GAS_PIN);
+
+  if (isnan(tempC)) tempC = -1000;
+  if (isnan(hum)) hum = -1000;
+
+  isNight = ldrValue > LDR_THRESHOLD;
+  gasDetected = gasValue >= GAS_THRESHOLD;
+}
+
+// ================== AUTO ==================
+void runAutoLogic() {
+  if (pirState) {
+    pirHoldUntil = millis() + PIR_HOLD_TIME;
+  }
+
+  if (isNight && millis() < pirHoldUntil) {
+    setLed1(true);
+  } else {
+    setLed1(false);
+  }
+
+  if (tempC >= TEMP_THRESHOLD) {
+    setFan(true);
+  } else {
+    setFan(false);
+  }
+
+  if (gasDetected) {
+    if (!gasAlarmActive && (millis() - gasLastTrigger >= GAS_COOLDOWN)) {
+      gasAlarmActive = true;
+      gasAlarmStart = millis();
+      gasLastTrigger = millis();
+
+      setBuzzer(true);
+      setLed2(true);
+      setDoor(true);
+
+      bot.sendMessage(CHAT_ID, "Gaz aniqlandi! Signal chalmoqda.", "");
+    }
+  }
+
+  if (gasAlarmActive && millis() - gasAlarmStart >= GAS_BUZZER_DURATION) {
+    gasAlarmActive = false;
+    setBuzzer(false);
+    setLed2(false);
+  }
+}
+
+// ================== MANUAL ==================
+void runManualLogic() {
+  if (gasAlarmActive) {
+    gasAlarmActive = false;
+  }
+
+  setLed1(led1Manual);
+  setLed2(led2Manual);
+  setBuzzer(buzzerManual);
+  setFan(fanManual);
+}
+
+// ================== EVENTLAR ==================
+void detectEvents() {
+  // Tun/Kun faqat almashganda
+  if (isNight != prevIsNight) {
+    if (isNight) showEvent("TUN", "", 5000);
+    else showEvent("KUN", "", 5000);
+    prevIsNight = isNight;
+  }
+
+  // Harakat faqat rising edge bo'lsa
+  if (pirState && !prevPirState) {
+    showEvent("Harakat", "sezildi", 2000);
+  }
+  prevPirState = pirState;
+
+  // Gaz signal chalayotganda doim shu yozuv tursin
+  if (gasAlarmActive) {
+    showEvent("Gaz: " + String(gasValue), "Signal chalmoqda", 500);
+  }
+
+  prevGasDetected = gasDetected;
+}
+
+// ================== LCD YUZ ==================
+void drawFaceFrame(int f) {
+  lcd.clear();
+
+  if (f == 0) {
+    lcd.setCursor(0, 0);
+    lcd.print("   o    o     ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  } else if (f == 1) {
+    lcd.setCursor(0, 0);
+    lcd.print("   O    O     ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  } else if (f == 2) {
+    lcd.setCursor(0, 0);
+    lcd.print("   -    -     ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  } else if (f == 3) {
+    lcd.setCursor(0, 0);
+    lcd.print("  o      o    ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  } else if (f == 4) {
+    lcd.setCursor(0, 0);
+    lcd.print("     o  o     ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("   o    o     ");
+    lcd.setCursor(0, 1);
+    lcd.print("     __       ");
+  }
+}
+
+void updateFaceAnimation() {
+  if (millis() - lastFaceFrame < FACE_INTERVAL) return;
+  lastFaceFrame = millis();
+
+  drawFaceFrame(faceFrame);
+  faceFrame++;
+  if (faceFrame > 4) faceFrame = 0;
+}
+
+// ================== LCD UPDATE ==================
+void updateLcd() {
+  if (eventScreenActive) {
+    if (millis() - eventScreenStart <= eventScreenDuration) {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print(eventLine1.substring(0, 16));
+      lcd.setCursor(0, 1);
+      lcd.print(eventLine2.substring(0, 16));
+      return;
+    } else {
+      eventScreenActive = false;
+    }
+  }
+
+  // Agar custom message bor bo'lsa, doim shu turadi
+  if (customWelcome.length() > 0) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("");
+    lcd.setCursor(0, 1);
+    lcd.print(customWelcome.substring(0, 16));
+    return;
+  }
+
+  // Bo'lmasa faqat yuz animatsiyasi
+  updateFaceAnimation();
+}
+
+// ================== SERIAL ==================
+void printSerial() {
+  Serial.println("----- SMART HOME -----");
+  Serial.println(getStatusText());
+  Serial.println("----------------------");
+}
+
+// ================== TELEGRAM ==================
+void handleSetMsg(String chat_id, String text) {
+  int idx = text.indexOf(' ');
+  if (idx == -1 || idx == text.length() - 1) {
+    bot.sendMessage(chat_id, "Matn yuborish: /setmsg Salom uy", "");
+    return;
+  }
+
+  String msg = text.substring(idx + 1);
+  saveWelcomeText(msg);
+  bot.sendMessage(chat_id, "Startup matn saqlandi", "");
+}
+
+void handleNewMessages(int numNewMessages) {
+  for (int i = 0; i < numNewMessages; i++) {
+    String chat_id = bot.messages[i].chat_id;
+    String text = bot.messages[i].text;
+
+    // if (chat_id != CHAT_ID) {
+    //   bot.sendMessage(chat_id, "Ruxsat yoq", "");
+    //   continue;
+    // }
+
+
+    if (text == "/start") {
+      String msg = "Smart Home bot tayyor\n";
+      msg += "/status\n";
+      msg += "/auto\n";
+      msg += "/manual\n";
+      msg += "/door_open /door_close\n";
+      msg += "/led1_on /led1_off\n";
+      msg += "/fan_on /fan_off\n";
+      msg += "/buzzer_on /buzzer_off\n";
+      msg += "/setmsg MATN\n";
+      msg += "/clearmsg";
+      bot.sendMessageWithReplyKeyboard(chat_id, msg, "", keyboardJson, true);
+    }
+
+    else if (text == "/status") {
+      bot.sendMessage(chat_id, getStatusText(), "");
+    }
+
+    else if (text == "/auto") {
+      autoMode = true;
+      resetManualStates();
+      setBuzzer(false);
+      setLed2(false);
+      bot.sendMessage(chat_id, "AUTO rejim yoqildi", "");
+    }
+
+    else if (text == "/manual") {
+      autoMode = false;
+      setLed1(false);
+      setLed2(false);
+      setBuzzer(false);
+      setFan(false);
+      bot.sendMessage(chat_id, "MANUAL rejim yoqildi", "");
+    }
+
+    else if (text == "/door_open") {
+      autoMode = false;
+      setDoor(true);
+      bot.sendMessage(chat_id, "Eshik ochildi", "");
+    }
+
+    else if (text == "/door_close") {
+      autoMode = false;
+      setDoor(false);
+      bot.sendMessage(chat_id, "Eshik yopildi", "");
+    }
+
+    else if (text == "/led1_on") {
+      autoMode = false;
+      led1Manual = true;
+      bot.sendMessage(chat_id, "LED1 yoqildi", "");
+    }
+
+    else if (text == "/led1_off") {
+      autoMode = false;
+      led1Manual = false;
+      bot.sendMessage(chat_id, "LED1 ochirildi", "");
+    }
+
+    else if (text == "/fan_on") {
+      autoMode = false;
+      fanManual = true;
+      bot.sendMessage(chat_id, "Fan yoqildi", "");
+    }
+
+    else if (text == "/fan_off") {
+      autoMode = false;
+      fanManual = false;
+      bot.sendMessage(chat_id, "Fan ochirildi", "");
+    }
+
+    else if (text == "/buzzer_on") {
+      autoMode = false;
+      buzzerManual = true;
+      bot.sendMessage(chat_id, "Buzzer yoqildi", "");
+    }
+
+    else if (text == "/buzzer_off") {
+      autoMode = false;
+      buzzerManual = false;
+      bot.sendMessage(chat_id, "Buzzer ochirildi", "");
+    }
+
+    else if (text == "/clearmsg") {
+      clearWelcomeText();
+      bot.sendMessage(chat_id, "Startup matn ochirildi", "");
+    }
+
+    else if (text.startsWith("/setmsg ")) {
+      handleSetMsg(chat_id, text);
+    }
+  }
+}
+
+// ================== WIFI ==================
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("WiFi ulanmoqda");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ================== STARTUP ==================
+void showStartupScreen() {
+  if (customWelcome.length() > 0) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Xush kelibsiz");
+    lcd.setCursor(0, 1);
+    lcd.print(customWelcome.substring(0, 16));
+    delay(2500);
+  } else {
+    for (int i = 0; i < 10; i++) {
+      drawFaceFrame(i % 5);
+      delay(110);
+    }
+  }
+}
+
+// ================== SETUP ==================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIR_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+  pinMode(GAS_PIN, INPUT);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED1_PIN, OUTPUT);
+  pinMode(LED2_PIN, OUTPUT);
+  pinMode(FAN_PIN, OUTPUT);
+
+  setBuzzer(false);
+  setLed1(false);
+  setLed2(false);
+  setFan(false);
+
+  dht.begin();
+
+  Wire.begin(LCD_SDA, LCD_SCL);
+  lcd.init();
+  lcd.backlight();
+
+  loadWelcomeText();
+  showStartupScreen();
+
+  doorServo.setPeriodHertz(50);
+  doorServo.attach(SERVO_DOOR_PIN, 500, 2400);
+  setDoor(false);
+
+  connectWiFi();
+  client.setInsecure();
+
+  bot.sendMessage(CHAT_ID, "Smart Home ishga tushdi", "");
+
+  readSensors();
+  prevIsNight = isNight;
+  prevPirState = pirState;
+  prevGasDetected = gasDetected;
+}
+
+// ================== LOOP ==================
+void loop() {
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL) {
+    lastSensorRead = millis();
+
+    readSensors();
+
+    if (autoMode) {
+      runAutoLogic();
+    } else {
+      runManualLogic();
+    }
+
+    detectEvents();
+  }
+
+  updateLcd();
+
+  if (millis() - lastSerialPrint >= SERIAL_INTERVAL) {
+    lastSerialPrint = millis();
+    printSerial();
+  }
+
+  if (millis() - lastBotCheck >= BOT_INTERVAL) {
+    lastBotCheck = millis();
+    int numNewMessages = bot.getUpdates(bot.last_message_received + 1);
+
+    while (numNewMessages) {
+      handleNewMessages(numNewMessages);
+      numNewMessages = bot.getUpdates(bot.last_message_received + 1);
+    }
+  }
+}
